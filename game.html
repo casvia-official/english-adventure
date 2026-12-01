@@ -1506,7 +1506,7 @@ function goToWorld(lv){
 
 // ============ ステージ画面 ============
 let currentLv=1,currentStage=null;
-let stageMode='all'; // 'all'=全問からランダム / 'uncleared'=未クリアのみ / 'weak'=正答率の低い問題を中心に
+let stageMode='all'; // 'all'=全問からランダム / 'uncleared'=未クリアのみ（「にがて中心」はモードではなく startWeakQuiz で直接開始）
 
 // 出題対象のプール（モードに応じてフィルタ）。シャッフル前の配列を返す
 function buildPool(lv){
@@ -1518,41 +1518,59 @@ function buildPool(lv){
   return all;
 }
 
-// ---- にがて中心モード：全問正解したことがあっても、通算の正答率が低い問題ほど出やすくする ----
-// 問題ごとの重み。通算の正答率を「(正解+1)/(回答+2)」でなめらかにして使うため、
-// 1回だけ正解した問題より、何度も正解している問題のほうが出にくくなる。
-// 未挑戦の問題は中くらいの重みにして、新しい問題も混ざるようにする。
+// ---- にがて中心：ミスしたことがある問題だけを出題し、十分に克服できた問題は外す ----
+// 押した時点で出題スタート（問題数の選択なし）。
+//  ・出題対象＝そのステージで「一度でも間違えたことがある」問題（回答数 > 正解数）
+//  ・卒業（除外）＝回答数が WEAK_MIN_ANSWERS 回以上 かつ 通算の正解率が WEAK_GRADUATE_RATE 以上
+//    （卒業後にまた間違えて正解率が下がれば、自動的に出題対象へ戻る）
+//  ・1回の出題数は最大 WEAK_SESSION_MAX 問。多いときは正解率の低い問題を優先して選ぶ
+const WEAK_MIN_ANSWERS=5;        // 卒業の判定を始める最低回答回数
+const WEAK_GRADUATE_RATE=0.8;    // この正解率以上で卒業（除外）
+const WEAK_SESSION_MAX=20;       // 1回に出題する最大問題数
+let weakSession=false;           // 「にがて中心」で遊んでいる最中か（やり直し・次の問題の動作に使う）
+
 function weakWeight(rec){
-  if(!rec||!rec.a)return 2;                       // 未挑戦
-  const sr=(rec.c+1)/(rec.a+2);                   // 通算の正答率（なめらか）
-  return 0.3+6*Math.pow(1-sr,2);                  // 正答率が低いほど大きい
+  if(!rec||!rec.a)return 1;
+  const sr=(rec.c+1)/(rec.a+2);                   // 通算の正解率（なめらか）
+  return 0.3+6*Math.pow(1-sr,2);                  // 正解率が低いほど大きい
 }
-// 通算の正答率が 80% 未満の問題数（「にがて」の目安として表示に使う）
-function countWeak(lv){
+// そのステージの「にがて問題」（ミスしたことがあり、まだ卒業していないもの）
+function weakPoolFor(lv){
   const qs=LS.getQStats();
   return QUESTIONS.filter(q=>{
     if(q.lv!==lv)return false;
     const r=qs[q.lv+'|'+q.q];
-    return r&&r.a>0&&(r.c/r.a)<0.8;
-  }).length;
+    if(!r||!(r.a>r.c))return false;                                       // ミスしたことが無い→対象外
+    if(r.a>=WEAK_MIN_ANSWERS&&(r.c/r.a)>=WEAK_GRADUATE_RATE)return false;  // 克服済み→除外
+    return true;
+  });
 }
-// 1問でも解いた実績があるか（にがて中心モードを選べる条件）
-function hasQStatsFor(lv){
+// ステージ画面の「にがて中心」ボタンから呼ばれる。押した時点で出題を始める
+function startWeakQuiz(lv){
+  spellSession=false;
+  const pool=weakPoolFor(lv);
+  if(!pool.length){
+    alert('にがて問題はもうありません🎉\nまたミスした問題が出たら、ここに集まるよ！');
+    goToWorld(lv);
+    return;
+  }
   const qs=LS.getQStats();
-  return QUESTIONS.some(q=>q.lv===lv&&qs[q.lv+'|'+q.q]&&qs[q.lv+'|'+q.q].a>0);
-}
-// 重み付きで count 問を重複なしに抽出（Efraimidis–Spirakis 法）
-function pickWeak(lv,count){
-  const qs=LS.getQStats();
-  return QUESTIONS.filter(q=>q.lv===lv)
-    .map(q=>({q,k:Math.pow(Math.random(),1/weakWeight(qs[q.lv+'|'+q.q]))}))
+  const picked=pool
+    .map(q=>({q,k:Math.pow(Math.random(),1/weakWeight(qs[q.lv+'|'+q.q]))}))   // 重み付きで重複なしに抽出
     .sort((a,b)=>b.k-a.k)
-    .slice(0,count)
+    .slice(0,WEAK_SESSION_MAX)
     .map(x=>x.q);
+  weakSession=true;
+  currentLv=lv;
+  quizQueue=shuffle(picked);
+  quizCountSelected=quizQueue.length;
+  quizIdx=0;score=0;streak=LS.getStats().curStreak||0;quizXP=0;quizLog=[];
+  document.getElementById('quiz-prog-fill').style.background=LV_INFO[lv].color;
+  showScreen('screen-quiz');
+  renderQuiz();
 }
-// 現在のモードに合わせて出題リストを作る（開始・やり直し共通）
+// 現在のモード（ぜんぶ／未クリア）に合わせて出題リストを作る（開始・やり直し共通）
 function pickQuestions(lv,count){
-  if(stageMode==='weak')return shuffle(pickWeak(lv,count));
   let pool=buildPool(lv);
   if(!pool.length)pool=QUESTIONS.filter(q=>q.lv===lv);
   return shuffle(pool).slice(0,count);
@@ -1572,10 +1590,8 @@ function renderStage(lv){
   const unclearedCount=total-collected;        // 未クリア問題数
   // 全クリア済みなら未クリアモードは選べないので強制的に全問へ
   if(stageMode==='uncleared'&&unclearedCount<=0)stageMode='all';
-  // まだ1問も解いていないステージではにがて中心モードは選べない
-  const weakAvailable=hasQStatsFor(lv);
-  const weakCount=weakAvailable?countWeak(lv):0;
-  if(stageMode==='weak'&&!weakAvailable)stageMode='all';
+  // 「にがて中心」＝ミスしたことがあり、まだ克服していない問題の数（0ならボタンは押せない）
+  const weakN=weakPoolFor(lv).length;
   const poolTotal=stageMode==='uncleared'?unclearedCount:total;
 
   const COUNTS=[
@@ -1599,7 +1615,7 @@ function renderStage(lv){
   hero.innerHTML=`
     <div class="count-hero-icon">${info.icon}</div>
     <div class="count-hero-name" style="color:${info.color}">${info.name}</div>
-    <div class="count-hero-sub">${stageMode==='uncleared'?`未クリア ${unclearedCount}問から出題`:stageMode==='weak'?`全${total}問 ・ 正答率の低い問題を中心に出題`:`全${total}問 ・ ランダム出題`}</div>
+    <div class="count-hero-sub">${stageMode==='uncleared'?`未クリア ${unclearedCount}問から出題`:`全${total}問 ・ ランダム出題`}</div>
   `;
   list.appendChild(hero);
 
@@ -1609,14 +1625,14 @@ function renderStage(lv){
   modeWrap.innerHTML=`
     <button class="mode-btn${stageMode==='all'?' active':''}" onclick="setStageMode('all')">🎲 ぜんぶから<span class="mode-sub">全${total}問</span></button>
     <button class="mode-btn${stageMode==='uncleared'?' active':''}" onclick="setStageMode('uncleared')" ${unclearedCount<=0?'disabled':''}>🎯 まだクリアしてない<span class="mode-sub">${unclearedCount<=0?'全部クリア済み✨':'残り'+unclearedCount+'問'}</span></button>
-    <button class="mode-btn${stageMode==='weak'?' active':''}" onclick="setStageMode('weak')" ${weakAvailable?'':'disabled'}>🔁 にがて中心<span class="mode-sub">${weakAvailable?(weakCount>0?'正答率の低い'+weakCount+'問を優先':'正答率が低い順に出題'):'解くと使えるよ'}</span></button>
+    <button class="mode-btn" onclick="startWeakQuiz(${lv})" ${weakN>0?'':'disabled'}>🔁 にがて中心<span class="mode-sub">${weakN>0?'ミスした'+weakN+'問をすぐ出題':'ミスした問題はまだないよ'}</span></button>
   `;
   list.appendChild(modeWrap);
 
   // 問題数ラベル
   const lbl=document.createElement('div');
   lbl.className='count-label';
-  lbl.textContent=stageMode==='uncleared'?'⚡ 未クリアから何問チャレンジする？':stageMode==='weak'?'⚡ にがて中心で何問チャレンジする？':'⚡ 何問チャレンジする？';
+  lbl.textContent=stageMode==='uncleared'?'⚡ 未クリアから何問チャレンジする？':'⚡ 何問チャレンジする？';
   list.appendChild(lbl);
 
   // ボタングリッド
@@ -1666,7 +1682,7 @@ let quizCountSelected=10;
 let quizLog=[]; // {q, correct, pickedIdx, correctIdx, shuffledChoices}
 
 function startQuizCount(lv,count){
-  spellSession=false;
+  spellSession=false; weakSession=false;
   currentLv=lv;
   quizCountSelected=count;
   quizQueue=pickQuestions(lv,count);
@@ -1742,7 +1758,7 @@ function startSpellStage(lv){
 }
 
 function startSpellQuiz(count){
-  spellSession=true;
+  spellSession=true; weakSession=false;
   currentLv=spellLv;
   const meta=SPELL_META[spellLv]||SPELL_META[9];
   const pool=shuffle(getSpellPool(spellLv)).slice(0,count);
@@ -2137,7 +2153,8 @@ function nextQ(){
   if(quizIdx>=quizQueue.length){
     // 1問だけモードは結果画面を出さず、そのまま次の1問へ（次へ/ステータスの選択は正解・不正解の画面で行う）
     if(quizCountSelected===1){
-      if(spellSession){startSpellQuiz(1);}else{startQuizCount(currentLv,1);}
+      if(weakSession){startWeakQuiz(currentLv);}
+      else if(spellSession){startSpellQuiz(1);}else{startQuizCount(currentLv,1);}
       return;
     }
     showResult();return;
@@ -2203,7 +2220,8 @@ function showResult(){
 }
 function retryQuiz(){
   if(spellSession){startSpellQuiz(quizCountSelected);return;}
-  // 現在のモード（ぜんぶ／未クリア／にがて中心）で再出題。未クリアモードで残りが無くなった場合は全問にフォールバック
+  if(weakSession){startWeakQuiz(currentLv);return;}   // にがて中心：克服した問題は外した最新の状態で組み直す
+  // 現在のモード（ぜんぶ／未クリア）で再出題。未クリアモードで残りが無くなった場合は全問にフォールバック
   quizQueue=pickQuestions(currentLv,quizCountSelected);
   if(!quizQueue.length)return;
   quizIdx=0;score=0;streak=LS.getStats().curStreak||0;quizXP=0;quizLog=[];
